@@ -1,4 +1,4 @@
-use log::debug;
+use log::{debug, warn};
 use rbx_dom_weak::{
     types::{Ref, Variant},
     Instance, WeakDom,
@@ -32,6 +32,7 @@ fn repr_instance<'a>(
     base: &'a Path,
     child: &'a Instance,
     has_scripts: &'a HashMap<Ref, bool>,
+    name: &str,
 ) -> Option<(Vec<Instruction<'a>>, Cow<'a, Path>)> {
     if has_scripts.get(&child.referent()) != Some(&true) {
         return None;
@@ -39,7 +40,7 @@ fn repr_instance<'a>(
 
     match child.class.as_str() {
         "Folder" => {
-            let folder_path = base.join(&child.name);
+            let folder_path = base.join(name);
             let owned: Cow<'a, Path> = Cow::Owned(folder_path);
             let clone = owned.clone();
             Some((
@@ -50,7 +51,6 @@ fn repr_instance<'a>(
                         contents: Cow::Owned(
                             serde_json::to_string_pretty(&MetaFile {
                                 class_name: None,
-                                // properties: BTreeMap::new(),
                                 ignore_unknown_instances: true,
                             })
                             .unwrap()
@@ -71,7 +71,11 @@ fn repr_instance<'a>(
                 _ => unreachable!(),
             };
 
-            let source = match child.properties.get("Source").expect("no Source") {
+            let source = match child
+                .properties
+                .get(&rbx_dom_weak::ustr("Source"))
+                .expect("no Source")
+            {
                 Variant::String(value) => value,
                 _ => unreachable!(),
             }
@@ -80,7 +84,7 @@ fn repr_instance<'a>(
             if child.children().is_empty() {
                 Some((
                     vec![Instruction::CreateFile {
-                        filename: Cow::Owned(base.join(format!("{}{}.lua", child.name, extension))),
+                        filename: Cow::Owned(base.join(format!("{}{}.lua", name, extension))),
                         contents: Cow::Borrowed(source),
                     }],
                     Cow::Borrowed(base),
@@ -89,7 +93,6 @@ fn repr_instance<'a>(
                 let meta_contents = Cow::Owned(
                     serde_json::to_string_pretty(&MetaFile {
                         class_name: None,
-                        // properties: BTreeMap::new(),
                         ignore_unknown_instances: true,
                     })
                     .expect("couldn't serialize meta")
@@ -104,7 +107,7 @@ fn repr_instance<'a>(
                     .count();
 
                 let total_children_count = child.children().len();
-                let folder_path: Cow<'a, Path> = Cow::Owned(base.join(&child.name));
+                let folder_path: Cow<'a, Path> = Cow::Owned(base.join(name));
 
                 // If there's no script children, make a named meta file
                 // If there's some script children, make a folder with a meta file
@@ -130,14 +133,12 @@ fn repr_instance<'a>(
                         vec![
                             Instruction::CreateFile {
                                 filename: Cow::Owned(
-                                    base.join(format!("{}{}.lua", child.name, extension)),
+                                    base.join(format!("{}{}.lua", name, extension)),
                                 ),
                                 contents: Cow::Borrowed(source),
                             },
                             Instruction::CreateFile {
-                                filename: Cow::Owned(
-                                    base.join(format!("{}.meta.json", child.name)),
-                                ),
+                                filename: Cow::Owned(base.join(format!("{}.meta.json", name))),
                                 contents: meta_contents,
                             },
                         ],
@@ -168,11 +169,16 @@ fn repr_instance<'a>(
 
         other_class => {
             // When all else fails, we can make a meta folder if there's scripts in it
-            match rbx_reflection::get_class_descriptor(other_class) {
+            match rbx_reflection_database::get_bundled()
+                .classes
+                .get(other_class)
+            {
                 Some(reflected) => {
                     let treat_as_service = RESPECTED_SERVICES.contains(other_class);
                     // Don't represent services not in respected-services
-                    if reflected.is_service() && !treat_as_service {
+                    if reflected.tags.contains(&rbx_reflection::ClassTag::Service)
+                        && !treat_as_service
+                    {
                         return None;
                     }
 
@@ -182,7 +188,7 @@ fn repr_instance<'a>(
                             return None;
                         }
 
-                        let new_base: Cow<'a, Path> = Cow::Owned(base.join(&child.name));
+                        let new_base: Cow<'a, Path> = Cow::Owned(base.join(name));
                         let mut instructions = Vec::new();
 
                         if !NON_TREE_SERVICES.contains(other_class) {
@@ -206,10 +212,9 @@ fn repr_instance<'a>(
             }
 
             // If there are scripts, we'll need to make a .meta.json folder
-            let folder_path: Cow<'a, Path> = Cow::Owned(base.join(&child.name));
+            let folder_path: Cow<'a, Path> = Cow::Owned(base.join(name));
             let meta = MetaFile {
-                class_name: Some(child.class.clone()),
-                // properties: properties.into_iter().collect(),
+                class_name: Some(child.class.to_string()),
                 ignore_unknown_instances: true,
             };
 
@@ -236,8 +241,36 @@ fn repr_instance<'a>(
 
 impl<'a, I: InstructionReader + ?Sized> TreeIterator<'a, I> {
     fn visit_instructions(&mut self, instance: &Instance, has_scripts: &HashMap<Ref, bool>) {
+        let mut reserved_names: HashSet<String> = instance
+            .children()
+            .iter()
+            .filter_map(|id| self.tree.get_by_ref(*id))
+            .map(|child| child.name.to_lowercase())
+            .collect();
+        let mut used_names = HashSet::new();
         for child_id in instance.children() {
             let child = self.tree.get_by_ref(*child_id).expect("got fake child id?");
+            if has_scripts.get(child_id) != Some(&true) {
+                continue;
+            }
+            let mut name = child.name.clone();
+            if !used_names.insert(name.to_lowercase()) {
+                let mut suffix = 2;
+                loop {
+                    name = format!("{}__{}", child.name, suffix);
+                    let key = name.to_lowercase();
+                    if !reserved_names.contains(&key) {
+                        reserved_names.insert(key.clone());
+                        used_names.insert(key);
+                        warn!(
+                            "Duplicate instance name {:?} under {:?}; exporting it as {:?}. References may need updating.",
+                            child.name, self.path, name
+                        );
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
 
             let (instructions_to_create_base, path) = if child.class == "StarterPlayer" {
                 // We can't respect StarterPlayer as a service, because then Rojo
@@ -253,7 +286,7 @@ impl<'a, I: InstructionReader + ?Sized> TreeIterator<'a, I> {
                     instructions.push(Instruction::AddToTree {
                         name: child.name.clone(),
                         partition: TreePartition {
-                            class_name: child.class.clone(),
+                            class_name: child.class.to_string(),
                             children: child
                                 .children()
                                 .iter()
@@ -277,7 +310,7 @@ impl<'a, I: InstructionReader + ?Sized> TreeIterator<'a, I> {
 
                 (instructions, folder_path)
             } else {
-                match repr_instance(&self.path, child, has_scripts) {
+                match repr_instance(&self.path, child, has_scripts, &name) {
                     Some((instructions_to_create_base, path)) => {
                         (instructions_to_create_base, path)
                     }

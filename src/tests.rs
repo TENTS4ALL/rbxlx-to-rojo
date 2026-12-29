@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::ErrorKind,
     time::Instant,
 };
 
@@ -82,8 +81,14 @@ impl InstructionReader for VirtualFileSystem {
                             let tree = rbx_xml::from_str_default(&contents_string)
                                 .expect("couldn't decode encoded xml");
                             let child_id = tree.root().children()[0];
-                            let child_instance = tree.get_by_ref(child_id).unwrap().clone();
-                            VirtualFileContents::Instance(child_instance.properties.to_owned())
+                            let child_instance = tree.get_by_ref(child_id).unwrap();
+                            VirtualFileContents::Instance(
+                                child_instance
+                                    .properties
+                                    .iter()
+                                    .map(|(key, value)| (key.to_string(), value.clone()))
+                                    .collect(),
+                            )
                         } else {
                             VirtualFileContents::Bytes(contents_string)
                         },
@@ -114,7 +119,9 @@ fn run_tests() {
 
         let mut source_path = path.clone();
         source_path.push("source.rbxmx");
-        let source = fs::read_to_string(&source_path).expect("couldn't read source.rbxmx");
+        let source = fs::read_to_string(&source_path)
+            .expect("couldn't read source.rbxmx")
+            .replace("\r\n", "\n");
 
         let time = Instant::now();
         let tree = rbx_xml::from_str_default(&source).expect("couldn't deserialize source.rbxmx");
@@ -137,27 +144,49 @@ fn run_tests() {
         expected_path.push("output.json");
         assert!(vfs.finished, "finish_instructions was not called");
 
-        if let Ok(expected) = fs::read_to_string(&expected_path) {
-            assert_eq!(
-                serde_json::from_str::<VirtualFileSystem>(&expected).unwrap(),
-                vfs,
-            );
-        } else {
-            let output = serde_json::to_string_pretty(&vfs).unwrap();
-            fs::write(&expected_path, output).expect("couldn't write to output.json");
-        }
+        let expected = fs::read_to_string(&expected_path).expect("couldn't read output.json");
+        assert_eq!(
+            serde_json::from_str::<VirtualFileSystem>(&expected).unwrap(),
+            vfs,
+        );
 
-        let filesystem_path = path.join("filesystem");
-        if let Err(error) = fs::remove_dir_all(&filesystem_path) {
-            match error.kind() {
-                ErrorKind::NotFound => {}
-                other => panic!("couldn't remove filesystem dir: {:?}", other),
-            }
-        }
-
-        fs::create_dir(&filesystem_path).unwrap();
-
-        let mut filesystem = FileSystem::from_root(filesystem_path);
+        let filesystem_path = tempfile::tempdir().expect("couldn't create temporary directory");
+        let mut filesystem = FileSystem::from_root(filesystem_path.path().to_path_buf());
         process_instructions(&tree, &mut filesystem);
     }
+}
+
+#[test]
+fn duplicate_scripts_keep_both_sources_without_overwriting_other_names() {
+    let tree = rbx_xml::from_str_default(r#"
+        <roblox version="4">
+          <Item class="Folder">
+            <Properties><string name="Name">Folder</string></Properties>
+            <Item class="ModuleScript"><Properties>
+              <string name="Name">Structures</string><ProtectedString name="Source">return 1</ProtectedString>
+            </Properties></Item>
+            <Item class="ModuleScript"><Properties>
+              <string name="Name">Structures</string><ProtectedString name="Source">return 2</ProtectedString>
+            </Properties></Item>
+            <Item class="ModuleScript"><Properties>
+              <string name="Name">Structures__2</string><ProtectedString name="Source">return 3</ProtectedString>
+            </Properties></Item>
+          </Item>
+        </roblox>
+    "#).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    process_instructions(&tree, &mut FileSystem::from_root(temp.path().to_path_buf()));
+    let folder = temp.path().join("src").join("Folder");
+    assert_eq!(
+        fs::read_to_string(folder.join("Structures.lua")).unwrap(),
+        "return 1"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("Structures__3.lua")).unwrap(),
+        "return 2"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("Structures__2.lua")).unwrap(),
+        "return 3"
+    );
 }
