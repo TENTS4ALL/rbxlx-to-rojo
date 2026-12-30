@@ -120,7 +120,7 @@ fn routine() -> Result<(), Problem> {
             rbx_xml::from_reader_default(file_source).map_err(Problem::XMLDecodeError)
         }
         Some(Cow::Borrowed("rbxm")) | Some(Cow::Borrowed("rbxl")) => {
-            rbx_binary::from_reader_default(file_source).map_err(Problem::BinaryDecodeError)
+            rbx_binary::from_reader(file_source).map_err(Problem::BinaryDecodeError)
         }
         _ => Err(Problem::InvalidFile),
     }?;
@@ -137,16 +137,27 @@ fn routine() -> Result<(), Problem> {
         },
     });
 
-    let mut filesystem = FileSystem::from_root(root.join(file_path.file_stem().unwrap()).into());
+    let project_root = root.join(file_path.file_stem().ok_or(Problem::InvalidFile)?);
+    fs::create_dir(&project_root).map_err(|error| {
+        Problem::IoError(
+            "create the project directory (it must not already exist)",
+            error,
+        )
+    })?;
+
+    let mut filesystem = FileSystem::from_root(project_root.clone());
 
     log_file.write().unwrap().replace(
-        fs::File::create(root.join("rbxlx-to-rojo.log"))
+        fs::File::create(project_root.join("rbxlx-to-rojo.log"))
             .map_err(|error| Problem::IoError("couldn't create log file", error))?,
     );
 
     info!("Starting processing, please wait a bit...");
     process_instructions(&tree, &mut filesystem);
-    info!("Done! Check rbxlx-to-rojo.log for a full log.");
+    info!(
+        "Done! Project: {:?}. Check rbxlx-to-rojo.log for warnings.",
+        project_root
+    );
     Ok(())
 }
 
@@ -154,5 +165,6 @@ fn main() {
     if let Err(error) = routine() {
         eprintln!("An error occurred while using rbxlx-to-rojo.");
         eprintln!("{}", error);
+        std::process::exit(1);
     }
 }
